@@ -32,7 +32,7 @@ Return ONLY a valid JSON array of 10 objects. Each object MUST have:
 def generate_10_stories():
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
     res = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-3.5-flash-lite",
         contents=MASTER_PROMPT,
         config={"response_mime_type": "application/json"},
     )
