@@ -1,7 +1,9 @@
 import json
 import os
+import random
 import subprocess
 import time
+import urllib.parse
 import requests
 from google import genai
 
@@ -18,7 +20,12 @@ Co-Character: Local friendly Indian vendor matching the location, wearing an apr
 Return ONLY a valid JSON array of 10 objects. Each object MUST have:
 - "title": short unique title (e.g. "Ice Cream Sweater")
 - "location": short English location description
-- "cinematic_prompt": 1-paragraph 4K hyper-realistic 10-second cinematic video prompt (Medium establishing -> Close-up baby -> Close-up vendor -> Medium close-up punchline & shock -> Extreme close-up baby laughing)
+- "scene_prompts": list of exactly 5 concise hyper-realistic 4K photography prompts (no text/watermarks) matching each dialogue cut:
+  1. Medium establishing shot of the Indian shop/stall with cute chubby Indian baby boy walking up and friendly Indian vendor
+  2. Close-up of the cute chubby Indian baby boy looking up and speaking curiously, bright studio lighting
+  3. Close-up of the friendly Indian vendor in apron smiling and responding expressively
+  4. Medium close-up of the cute baby grinning mischievously and vendor in wide-eyed shock
+  5. Extreme close-up of the cute Indian baby laughing hysterically showing two tiny teeth, bokeh background
 - "dialogues": list of exactly 5 objects in order:
   1. {"speaker": "Kid", "text": "..."}
   2. {"speaker": "Shopkeeper", "text": "..."}
@@ -38,6 +45,30 @@ def generate_10_stories():
     )
     return json.loads(res.text)
 
+def download_scene_image(prompt, out_path):
+    full_prompt = f"{prompt}, 4k hyper-realistic photography, vibrant colors, cinematic lighting, vertical 9:16"
+    url = (
+        f"https://image.pollinations.ai/prompt/{urllib.parse.quote(full_prompt)}"
+        f"?width=1080&height=1920&nologo=true&seed={random.randint(1, 999999)}"
+    )
+    for attempt in range(2):
+        try:
+            r = requests.get(url, timeout=90)
+            if r.status_code == 200 and r.headers.get("content-type", "").startswith("image/"):
+                with open(out_path, "wb") as f:
+                    f.write(r.content)
+                return True
+        except Exception as e:
+            print(f"Image fetch attempt {attempt+1} failed: {e}")
+        time.sleep(3)
+    return False
+
+def make_fallback_image(out_path):
+    subprocess.run(
+        ["ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=#11131a:s=1080x1920", "-frames:v", "1", out_path],
+        check=True,
+    )
+
 def fmt_ts(sec):
     h = int(sec // 3600)
     m = int((sec % 3600) // 60)
@@ -45,13 +76,27 @@ def fmt_ts(sec):
     ms = int((sec - int(sec)) * 1000)
     return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
-def build_dialogue_reel(story, out_mp4="reel.mp4"):
-    concat_lines = []
+def build_visual_reel(story, out_mp4="reel.mp4"):
+    clip_list = []
     srt_blocks = []
     t = 0.0
+    last_good_img = None
 
+    scenes = story.get("scene_prompts", [])
     for i, d in enumerate(story["dialogues"]):
         mp3 = f"line_{i}.mp3"
+        img = f"scene_{i}.jpg"
+        clip = f"clip_{i}.mp4"
+
+        scene_prompt = scenes[i] if i < len(scenes) else f"Cute Indian baby boy at {story['location']}"
+        if download_scene_image(scene_prompt, img):
+            last_good_img = img
+        elif last_good_img:
+            img = last_good_img
+        else:
+            make_fallback_image(img)
+            last_good_img = img
+
         is_kid = d["speaker"].lower() == "kid"
         voice = "hi-IN-SwaraNeural" if is_kid else "hi-IN-MadhurNeural"
         pitch = "+35Hz" if is_kid else "+0Hz"
@@ -79,37 +124,56 @@ def build_dialogue_reel(story, out_mp4="reel.mp4"):
                 text=True,
             ).strip()
         )
-        concat_lines.append(f"file '{mp3}'")
+        frames = max(int(dur * 30) + 1, 30)
+
+        vf_zoom = (
+            "scale=2160:3840:force_original_aspect_ratio=increase,"
+            "crop=2160:3840,"
+            f"zoompan=z='min(zoom+0.0012,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d={frames}:s=1080x1920:fps=30"
+        )
+        subprocess.run(
+            [
+                "ffmpeg", "-y",
+                "-loop", "1", "-i", img,
+                "-i", mp3,
+                "-vf", vf_zoom,
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "192k",
+                "-t", str(dur),
+                clip,
+            ],
+            check=True,
+        )
+
+        clip_list.append(f"file '{clip}'")
         srt_blocks.append(
             f"{i+1}\n{fmt_ts(t)} --> {fmt_ts(t + dur)}\n{d['speaker']}: {d['text']}\n"
         )
         t += dur
 
-    with open("list.txt", "w") as f:
-        f.write("\n".join(concat_lines))
+    with open("clips.txt", "w") as f:
+        f.write("\n".join(clip_list))
     with open("subs.srt", "w", encoding="utf-8") as f:
         f.write("\n".join(srt_blocks))
 
     subprocess.run(
-        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "list.txt", "-c", "copy", "voice.mp3"],
+        ["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", "clips.txt", "-c", "copy", "merged.mp4"],
         check=True,
     )
 
-    vf = (
+    vf_subs = (
         "subtitles=subs.srt:force_style="
-        "'Alignment=10,FontName=Noto Sans Devanagari,FontSize=15,"
+        "'Alignment=2,FontName=Noto Sans Devanagari,FontSize=15,"
         "PrimaryColour=&H0000FFFF,OutlineColour=&H00000000,"
-        "BorderStyle=1,Outline=2,Shadow=1,MarginV=120'"
+        "BorderStyle=1,Outline=2,Shadow=1,MarginV=180'"
     )
     subprocess.run(
         [
             "ffmpeg", "-y",
-            "-f", "lavfi", "-i", "color=c=#11131a:s=1080x1920:r=30",
-            "-i", "voice.mp3",
-            "-vf", vf,
+            "-i", "merged.mp4",
+            "-vf", vf_subs,
             "-c:v", "libx264", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-b:a", "192k",
-            "-shortest", "-movflags", "+faststart",
+            "-c:a", "copy", "-movflags", "+faststart",
             out_mp4,
         ],
         check=True,
@@ -178,9 +242,8 @@ def main():
     stories = generate_10_stories()
     chosen = next((s for s in stories if s["title"] not in used), stories[0])
     print(f"Chosen: {chosen['title']} @ {chosen['location']}")
-    print(f"Cinematic Prompt: {chosen['cinematic_prompt']}")
 
-    mp4 = build_dialogue_reel(chosen)
+    mp4 = build_visual_reel(chosen)
     video_url = upload_to_cloudinary(mp4)
     publish_to_instagram(
         os.environ["IG_USER_ID"],
